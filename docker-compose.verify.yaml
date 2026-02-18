@@ -1,0 +1,16 @@
+version: "3.3"
+services:
+  waha-verify:
+    image: waha-multi-session:local
+    restart: always
+    environment:
+      - WHATSAPP_DEFAULT_ENGINE=WEBJS
+      # Enable debug logging for testing
+      - WAHA_DEBUG_LEVEL=debug
+      - WAHA_PRINT_QR=false
+      - WAHA_LOCAL_STORE_BASE_DIR=./.sessions-verify
+      - WHATSAPP_API_KEY=verification_secret_key_123
+    ports:
+      - "3001:3000"
+    volumes:
+      - "./.sessions-verify:/app/.sessions-verify"
