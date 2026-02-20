@@ -276,7 +276,7 @@ export class WhatsappSessionWebJSCore extends WhatsappSession {
     const base = process.env.WAHA_LOCAL_STORE_BASE_DIR || './.sessions';
     clientOptions.authStrategy = new LocalAuth({
       clientId: this.name,
-      dataPath: `${base}/webjs/default`,
+      dataPath: `${base}/webjs/${this.name}`,
       logger: this.logger,
       rmMaxRetries: undefined,
     });

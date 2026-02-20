@@ -4,6 +4,7 @@ import {
   NotFoundException,
   OnModuleInit,
   UnprocessableEntityException,
+  Logger,
 } from '@nestjs/common';
 import {
   AppsService,
@@ -165,6 +166,7 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
       );
     }
     this.log.info({ session: name }, `Starting session...`);
+    Logger.log(`Starting session: ${name}`);
     const sessionConfigData = this.sessionConfigs.get(name);
 
     // Configure logger for the session
