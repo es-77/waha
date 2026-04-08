@@ -46,41 +46,25 @@ import { EngineConfigService } from './config/EngineConfigService';
 import { WhatsappSessionNoWebCore } from './engines/noweb/session.noweb.core';
 import { WhatsappSessionWPPCore } from './engines/wpp/session.wpp.core';
 import { WhatsappSessionWebJSCore } from './engines/webjs/session.webjs.core';
-import { DOCS_URL } from './exceptions';
 import { getProxyConfig } from './helpers.proxy';
 import { MediaManager } from './media/MediaManager';
 import { LocalSessionAuthRepository } from './storage/LocalSessionAuthRepository';
 import { LocalStoreCore } from './storage/LocalStoreCore';
 import { CoreApiKeyRepository } from './storage/CoreApiKeyRepository';
 
-export class OnlyDefaultSessionIsAllowed extends UnprocessableEntityException {
-  constructor(name: string) {
-    const encoded = Buffer.from(name, 'utf-8').toString('base64');
-    super(
-      `WAHA Core support only 'default' session. You tried to access '${name}' session (base64: ${encoded}). ` +
-        `If you want to run more then one WhatsApp account - please get WAHA PLUS version. Check this out: ${DOCS_URL}`,
-    );
-  }
-}
-
-enum DefaultSessionStatus {
-  REMOVED = undefined,
-  STOPPED = null,
-}
-
 @Injectable()
 export class SessionManagerCore extends SessionManager implements OnModuleInit {
   SESSION_STOP_TIMEOUT = 3000;
 
-  // session - exists and running (or failed or smth)
-  // null - stopped
-  // undefined - removed
-  private session: WhatsappSession | DefaultSessionStatus;
-  private sessionConfig?: SessionConfig;
+  // Map of session name -> session instance (null = stopped, not present = removed)
+  private sessions: Map<string, WhatsappSession | null>;
+  // Map of session name -> session config
+  private sessionConfigs: Map<string, SessionConfig>;
+
   DEFAULT = 'default';
 
   protected readonly EngineClass: typeof WhatsappSession;
-  protected events2: DefaultMap<WAHAEvents, SwitchObservable<any>>;
+  protected events2: Map<string, DefaultMap<WAHAEvents, SwitchObservable<any>>>;
   protected readonly engineBootstrap: EngineBootstrap;
 
   constructor(
@@ -95,23 +79,18 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
     appsService: IAppsService,
   ) {
     super(log, config, gowsConfigService, appsService);
-    this.session = DefaultSessionStatus.STOPPED;
-    this.sessionConfig = null;
+    this.sessions = new Map();
+    this.sessionConfigs = new Map();
     const engineName = this.engineConfigService.getDefaultEngineName();
     this.EngineClass = this.getEngine(engineName);
     this.engineBootstrap = this.getEngineBootstrap(engineName);
 
-    this.events2 = new DefaultMap<WAHAEvents, SwitchObservable<any>>(
-      (key) =>
-        new SwitchObservable((obs$) => {
-          return obs$.pipe(retry(), share());
-        }),
-    );
+    this.events2 = new Map();
 
     this.store = new LocalStoreCore(getNamespace(), getSessionNamespace());
     this.sessionAuthRepository = new LocalSessionAuthRepository(this.store);
     this.clearStorage().catch((error) => {
-      this.log.error({ error }, 'Error while clearing storage');
+      this.log.error({ error: error }, 'Error while clearing storage');
     });
   }
 
@@ -129,15 +108,12 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
     }
   }
 
-  private onlyDefault(name: string) {
-    if (name !== this.DEFAULT) {
-      throw new OnlyDefaultSessionIsAllowed(name);
-    }
-  }
-
   async beforeApplicationShutdown(signal?: string) {
-    if (this.session) {
-      await this.stop(this.DEFAULT, true);
+    void signal;
+    for (const name of this.sessions.keys()) {
+      if (this.sessions.get(name)) {
+        await this.stop(name, true);
+      }
     }
     this.stopEvents();
     await this.engineBootstrap.shutdown();
@@ -157,34 +133,56 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
     await storage.purge();
   }
 
+  private getOrCreateSessionEvents(
+    name: string,
+  ): DefaultMap<WAHAEvents, SwitchObservable<any>> {
+    if (!this.events2.has(name)) {
+      this.events2.set(
+        name,
+        new DefaultMap<WAHAEvents, SwitchObservable<any>>(
+          (key) =>
+            new SwitchObservable((obs$) => {
+              void key;
+              return obs$.pipe(retry(), share());
+            }),
+        ),
+      );
+    }
+    return this.events2.get(name)!;
+  }
+
   //
   // API Methods
   //
   async exists(name: string): Promise<boolean> {
-    this.onlyDefault(name);
-    return this.session !== DefaultSessionStatus.REMOVED;
+    return this.sessions.has(name);
   }
 
   isRunning(name: string): boolean {
-    this.onlyDefault(name);
-    return !!this.session;
+    return !!this.sessions.get(name);
   }
 
   async upsert(name: string, config?: SessionConfig): Promise<void> {
-    this.onlyDefault(name);
-    this.sessionConfig = config;
+    this.sessionConfigs.set(name, config);
+    if (!this.sessions.has(name)) {
+      this.sessions.set(name, null);
+    }
   }
 
   async start(name: string): Promise<SessionDTO> {
-    this.onlyDefault(name);
-    if (this.session) {
+    // Auto-register the session if it was never upserted (e.g. predefined sessions)
+    if (!this.sessions.has(name)) {
+      this.sessions.set(name, null);
+    }
+    if (this.sessions.get(name)) {
       throw new UnprocessableEntityException(
-        `Session '${this.DEFAULT}' is already started.`,
+        `Session '${name}' is already started.`,
       );
     }
     this.log.info({ session: name }, `Starting session...`);
+    const sessionConfig = this.sessionConfigs.get(name);
     const logger = this.log.logger.child({ session: name });
-    logger.level = getPinoLogLevel(this.sessionConfig?.debug);
+    logger.level = getPinoLogLevel(sessionConfig?.debug);
     const loggerBuilder: LoggerBuilder = logger;
 
     const storage = await this.mediaStorageFactory.build(
@@ -199,32 +197,32 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
     );
 
     const webhook = new WebhookConductor(loggerBuilder);
-    const proxyConfig = this.getProxyConfig();
-    const sessionConfig: SessionParams = {
-      name,
-      mediaManager,
-      loggerBuilder,
+    const proxyConfig = this.getProxyConfig(name);
+    const sessionParams: SessionParams = {
+      name: name,
+      mediaManager: mediaManager,
+      loggerBuilder: loggerBuilder,
       printQR: this.engineConfigService.shouldPrintQR,
       sessionStore: this.store,
       proxyConfig: proxyConfig,
-      sessionConfig: this.sessionConfig,
-      ignore: this.ignoreChatsConfig(this.sessionConfig),
+      sessionConfig: sessionConfig,
+      ignore: this.ignoreChatsConfig(sessionConfig as SessionConfig),
     };
     if (this.EngineClass === WhatsappSessionWebJSCore) {
-      sessionConfig.engineConfig = this.webjsEngineConfigService.getConfig();
+      sessionParams.engineConfig = this.webjsEngineConfigService.getConfig();
     } else if (this.EngineClass === WhatsappSessionWPPCore) {
-      sessionConfig.engineConfig = this.wppEngineConfigService.getConfig();
+      sessionParams.engineConfig = this.wppEngineConfigService.getConfig();
     } else if (this.EngineClass === WhatsappSessionGoWSCore) {
-      sessionConfig.engineConfig = this.gowsConfigService.getConfig();
+      sessionParams.engineConfig = this.gowsConfigService.getConfig();
     }
     await this.sessionAuthRepository.init(name);
     // @ts-ignore
-    const session = new this.EngineClass(sessionConfig);
-    this.session = session;
-    this.updateSession();
+    const session = new this.EngineClass(sessionParams);
+    this.sessions.set(name, session);
+    this.updateSession(name);
 
     // configure webhooks
-    const webhooks = this.getWebhooks();
+    const webhooks = this.getWebhooks(name);
     webhook.configure(session, webhooks);
 
     // Apps
@@ -253,26 +251,25 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
     };
   }
 
-  private updateSession() {
-    if (!this.session) {
+  private updateSession(name: string) {
+    const session = this.sessions.get(name);
+    if (!session) {
       return;
     }
-    const session: WhatsappSession = this.session as WhatsappSession;
-    for (const eventName in WAHAEvents) {
-      const event = WAHAEvents[eventName];
+    const sessionEvents = this.getOrCreateSessionEvents(name);
+    for (const event of Object.values(WAHAEvents)) {
       const stream$ = session
         .getEventObservable(event)
         .pipe(map(populateSessionInfo(event, session)));
-      this.events2.get(event).switch(stream$);
+      sessionEvents.get(event).switch(stream$);
     }
   }
 
   getSessionEvent(session: string, event: WAHAEvents): Observable<any> {
-    return this.events2.get(event);
+    return this.getOrCreateSessionEvents(session).get(event);
   }
 
   async stop(name: string, silent: boolean): Promise<void> {
-    this.onlyDefault(name);
     if (!this.isRunning(name)) {
       this.log.debug({ session: name }, `Session is not running.`);
       return;
@@ -289,44 +286,47 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
       }
     }
     this.log.info({ session: name }, `Session has been stopped.`);
-    this.session = DefaultSessionStatus.STOPPED;
-    this.updateSession();
+    this.sessions.set(name, null);
+    this.updateSession(name);
     await sleep(this.SESSION_STOP_TIMEOUT);
   }
 
   async unpair(name: string) {
-    if (!this.session) {
+    const session = this.sessions.get(name);
+    if (!session) {
       return;
     }
-    const session = this.session as WhatsappSession;
 
     this.log.info({ session: name }, 'Unpairing the device from account...');
-    await session.unpair().catch((err) => {
+    await (session as WhatsappSession).unpair().catch((err) => {
       this.log.warn(`Error while unpairing from device: ${err}`);
     });
     await sleep(1000);
   }
 
   async logout(name: string): Promise<void> {
-    this.onlyDefault(name);
     await this.sessionAuthRepository.clean(name);
   }
 
   async delete(name: string): Promise<void> {
-    this.onlyDefault(name);
     await this.appsService.removeBySession(this, name);
-    this.session = DefaultSessionStatus.REMOVED;
-    this.updateSession();
-    this.sessionConfig = undefined;
+    this.sessions.delete(name);
+    this.sessionConfigs.delete(name);
+    const events = this.events2.get(name);
+    if (events) {
+      complete(events);
+      this.events2.delete(name);
+    }
   }
 
   /**
    * Combine per session and global webhooks
    */
-  private getWebhooks() {
+  private getWebhooks(name: string) {
     let webhooks: WebhookConfig[] = [];
-    if (this.sessionConfig?.webhooks) {
-      webhooks = webhooks.concat(this.sessionConfig.webhooks);
+    const sessionConfig = this.sessionConfigs.get(name);
+    if (sessionConfig?.webhooks) {
+      webhooks = webhooks.concat(sessionConfig.webhooks);
     }
     const globalWebhookConfig = this.config.getWebhookConfig();
     if (globalWebhookConfig) {
@@ -338,20 +338,22 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
   /**
    * Get either session's or global proxy if defined
    */
-  protected getProxyConfig(): ProxyConfig | undefined {
-    if (this.sessionConfig?.proxy) {
-      return this.sessionConfig.proxy;
+  protected getProxyConfig(name: string): ProxyConfig | undefined {
+    const sessionConfig = this.sessionConfigs.get(name);
+    if (sessionConfig?.proxy) {
+      return sessionConfig.proxy;
     }
-    if (!this.session) {
-      return undefined;
+    const runningSessions: Record<string, WhatsappSession> = {};
+    for (const [sessionName, session] of this.sessions) {
+      if (session) {
+        runningSessions[sessionName] = session as WhatsappSession;
+      }
     }
-    const sessions = { [this.DEFAULT]: this.session as WhatsappSession };
-    return getProxyConfig(this.config, sessions, this.DEFAULT);
+    return getProxyConfig(this.config, runningSessions, name);
   }
 
   getSession(name: string): WhatsappSession {
-    this.onlyDefault(name);
-    const session = this.session;
+    const session = this.sessions.get(name);
     if (!session) {
       throw new NotFoundException(
         `We didn't find a session with name '${name}'.\n` +
@@ -362,45 +364,41 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
   }
 
   async getSessions(all: boolean): Promise<SessionInfo[]> {
-    if (this.session === DefaultSessionStatus.STOPPED && all) {
-      return [
-        {
-          name: this.DEFAULT,
+    const result: SessionInfo[] = [];
+    for (const [name, session] of this.sessions) {
+      if (!session && !all) {
+        continue;
+      }
+      if (!session) {
+        result.push({
+          name: name,
           status: WAHASessionStatus.STOPPED,
-          config: this.sessionConfig,
-          me: null,
+          config: this.sessionConfigs.get(name),
+          me: undefined,
           presence: null,
           timestamps: {
             activity: null,
           },
-        },
-      ];
+        });
+      } else {
+        const me = session.getSessionMeInfo();
+        result.push({
+          name: session.name,
+          status: session.status,
+          config: session.sessionConfig,
+          me: me ?? undefined,
+          presence: session.presence,
+          timestamps: {
+            activity: session.getLastActivityTimestamp() ?? null,
+          },
+        });
+      }
     }
-    if (this.session === DefaultSessionStatus.REMOVED && all) {
-      return [];
-    }
-    if (!this.session && !all) {
-      return [];
-    }
-
-    const session = this.session as WhatsappSession;
-    const me = session?.getSessionMeInfo();
-    return [
-      {
-        name: session.name,
-        status: session.status,
-        config: session.sessionConfig,
-        me: me,
-        presence: session.presence,
-        timestamps: {
-          activity: session?.getLastActivityTimestamp(),
-        },
-      },
-    ];
+    return result;
   }
 
-  private async fetchEngineInfo() {
-    const session = this.session as WhatsappSession;
+  private async fetchEngineInfo(name: string) {
+    const session = this.sessions.get(name) as WhatsappSession;
     // Get engine info
     let engineInfo = {};
     if (session) {
@@ -421,21 +419,25 @@ export class SessionManagerCore extends SessionManager implements OnModuleInit {
   }
 
   async getSessionInfo(name: string): Promise<SessionDetailedInfo | null> {
-    this.onlyDefault(name);
-    const sessions = await this.getSessions(true);
-    if (sessions.length === 0) {
+    if (!this.sessions.has(name)) {
       return null;
     }
-    const session = sessions[0];
-    const engine = await this.fetchEngineInfo();
+    const sessions = await this.getSessions(true);
+    const sessionInfo = sessions.find((s) => s.name === name);
+    if (!sessionInfo) {
+      return null;
+    }
+    const engine = await this.fetchEngineInfo(name);
     return {
-      ...session,
+      ...sessionInfo,
       engine: engine,
     };
   }
 
   protected stopEvents() {
-    complete(this.events2);
+    for (const events of this.events2.values()) {
+      complete(events);
+    }
   }
 
   async onModuleInit() {
